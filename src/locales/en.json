@@ -205,7 +205,7 @@
   "forms.ovpnRaw": "OpenVPN configuration (.ovpn)",
   "forms.ovpnRawHint": "Paste the .ovpn contents. Put certificates and keys in inline blocks, such as <ca>. File import does this for you.",
   "forms.password": "Password",
-  "forms.pickerPathMissing": "Enter the full path to {name}. The file picker gives only the file name.",
+  "forms.pickerPortalUnavailable": "The XDG Desktop Portal file chooser is unavailable. Enter the full path.",
   "forms.port": "Port",
   "forms.pppdDns": "Use DNS through pppd (pppd-use-peerdns)",
   "forms.presharedKey": "Preshared key",

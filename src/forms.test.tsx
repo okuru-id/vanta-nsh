@@ -1,7 +1,8 @@
 import { mount, signal, View, type ViewRef } from "nsh";
-import { expect, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
 import { FortiForm } from "./FortiForm";
 import { OpenvpnForm, openvpnOptions } from "./OpenvpnForm";
+import en from "./locales/en.json";
 import { validPort } from "./PortField";
 import { extractPrivateKey, readWireguardField, setWireguardField, wireguardHook } from "./WireguardForm";
 import type { FortiProfile, OvpnProfile } from "./types";
@@ -76,5 +77,75 @@ test("mounts the FortiGate and OpenVPN forms in QuickJS", async () => {
     expect((await root?.measure())?.bounds.size.height).toBeGreaterThan(0);
   } finally {
     unmount();
+  }
+});
+
+test("fills the OpenVPN path and uses it when the user selects Import", async () => {
+  const path = "/tmp/VPN profiles/office.ovpn";
+  const app = await open("../test/AppFixture.tsx", {
+    platform: "linux", width: 1100, height: 900,
+    host: {
+      params: {
+        picker: {
+          title: en["forms.browseConfig"],
+          filters: [{ name: en["forms.ovpnRaw"], extensions: ["ovpn", "conf"] }],
+          results: [path],
+        },
+        configImport: {
+          path,
+          kind: "openvpn",
+          result: { profile: openvpn, password: null, warnings: [] },
+        },
+      },
+    },
+  });
+  try {
+    await app.press("id:add-connection");
+    await app.press("OpenVPN");
+    await app.press(en["forms.importConfig"]);
+    await app.press(en["forms.browseConfig"]);
+    expect(app.value(en["forms.configPath"])).toBe(path);
+    expect(app.texts()).not.toContain(en["forms.imported"]);
+    await app.press(en["forms.importFile"]);
+    expect(app.texts()).toContain(en["forms.imported"]);
+    expect(app.value(en["forms.ovpnRaw"])).toBe(openvpn.config);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("fills the SSH key path and keeps it after cancellation or a portal error", async () => {
+  const path = "/tmp/SSH keys/id_ed25519";
+  const app = await open("../test/AppFixture.tsx", {
+    platform: "linux", width: 1100, height: 900,
+    host: {
+      params: {
+        picker: {
+          title: en["forms.browseKey"],
+          filters: [],
+          results: [path, null, { error: "XDG Desktop Portal file chooser is unavailable" }],
+        },
+      },
+    },
+  });
+  try {
+    await app.press("id:add-connection");
+    await app.press("SSH exit");
+    await app.press(`label:${en["forms.sshAuth"]}`);
+    await app.press(en["forms.sshKey"]);
+    await app.press(en["forms.browseKey"]);
+    expect(app.value(en["forms.keyPath"])).toBe(path);
+    await app.press(en["forms.browseKey"]);
+    expect(app.value(en["forms.keyPath"])).toBe(path);
+    expect(app.texts()).not.toContain(en["forms.pickerPortalUnavailable"]);
+    await app.press(en["forms.browseKey"]);
+    expect(app.texts()).toContain(en["forms.pickerPortalUnavailable"]);
+    expect(app.value(en["forms.keyPath"])).toBe(path);
+    await app.clear(en["forms.keyPath"]);
+    await app.type(en["forms.keyPath"], "/tmp/manual-key");
+    expect(app.value(en["forms.keyPath"])).toBe("/tmp/manual-key");
+    expect(app.texts()).not.toContain(en["forms.pickerPortalUnavailable"]);
+  } finally {
+    app.dispose();
   }
 });

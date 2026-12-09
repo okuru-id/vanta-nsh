@@ -1,10 +1,10 @@
 import { cleanup, host, mount } from "nsh";
 import { Application, currentWindow, Window } from "nsh/desktop";
-import { Vpn } from "vanta-native";
+import { Vpn, type PathFilter } from "vanta-native";
 import { App } from "../src/App";
 import { createVpnStore } from "../src/store";
 import { setupTray } from "../src/tray";
-import type { FortiProfile, KvEntries, Profile, Snapshot, VpnEvent } from "../src/types";
+import type { FortiProfile, Imported, KvEntries, Profile, Snapshot, VpnEvent } from "../src/types";
 
 const office: FortiProfile = {
   id: "office", name: "Office Forti", kind: "fortigate", group: "Work", auto_reconnect: true,
@@ -20,6 +20,23 @@ const statuses = new Map<string, Snapshot>();
 const secrets = new Map([["office", "test-secret"]]);
 const listeners = new Set<(message: unknown) => void>();
 let locked = host.params.locked === true;
+const picker = host.params.picker as unknown as {
+  title: string;
+  filters: PathFilter[];
+  results: (string | null | { error: string })[];
+} | undefined;
+const configImport = host.params.configImport as unknown as {
+  path: string;
+  kind: Profile["kind"];
+  result: Imported;
+} | undefined;
+let pickAttempt = 0;
+
+// Host params do not keep key order, so compare fields directly.
+function sameFilters(a: PathFilter[], b: PathFilter[]): boolean {
+  return a.length === b.length && a.every((f, i) =>
+    f.name === b[i].name && f.extensions.join() === b[i].extensions.join());
+}
 
 function emit(event: VpnEvent): void {
   if (event.event === "conn-status") statuses.set(event.payload.id, event.payload);
@@ -73,6 +90,20 @@ const fake: Partial<typeof Vpn> = {
   disconnect: (id) => emit({ event: "conn-status", payload: { id, phase: "disconnected", message: "" } }),
   tunnelStats: async () => ({ rx: 1024, tx: 2048, routes: [{ dst: "10.0.0.0/8", dev: "tun0" }] }),
   resolveHost: async () => "192.0.2.10",
+  pickPath: async (title, filters, directory) => {
+    if (!picker || title !== picker.title || !sameFilters(filters, picker.filters) || directory) {
+      throw new Error("Unexpected picker parameters.");
+    }
+    const result = picker.results[pickAttempt++];
+    if (result && typeof result === "object") throw new Error(result.error);
+    return result ?? null;
+  },
+  importConfig: async (path, kind) => {
+    if (!configImport || path !== configImport.path || kind !== configImport.kind) {
+      throw new Error("Unexpected config import.");
+    }
+    return configImport.result;
+  },
   nbStatus: async () => ({ installed: false, state: "" }),
   tsStatus: async () => ({ installed: false, state: "" }),
 };

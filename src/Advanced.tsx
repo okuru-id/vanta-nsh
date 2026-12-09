@@ -1,5 +1,5 @@
-import { cleanup, computed, Picker, signal, split, Text, View, type JSX, type PickFileFilter } from "nsh";
-import { Vpn } from "vanta-native";
+import { cleanup, computed, signal, split, Text, View, type JSX } from "nsh";
+import { Vpn, type PathFilter } from "vanta-native";
 import { GroupPicker } from "./GroupPicker";
 import { t } from "./i18n";
 import { useVpnStore } from "./store";
@@ -153,26 +153,27 @@ export function ProfileForm<P extends Profile>(props: ProfileFormProps<P> & {
 
 type ImportProfile = Imported["profile"];
 
-export async function pickLocalFile(filters?: PickFileFilter[]) {
-  const [file] = await Picker.pickFiles({ multiple: false, filters, maxSize: 1 });
-  if (!file) return null;
-  // The installed Picker returns metadata. Accept a path when a runtime supplies one.
-  return {
-    name: file.name,
-    path: "path" in file && typeof file.path === "string" && file.path.startsWith("/") ? file.path : "",
-  };
+export async function pickLocalPath(title: string, filters: PathFilter[] = []): Promise<string | null> {
+  try {
+    return await Vpn.pickPath(title, filters);
+  } catch (error) {
+    if (errorMessage(error).includes("XDG Desktop Portal file chooser is unavailable")) {
+      throw new Error(t("forms.pickerPortalUnavailable"));
+    }
+    throw error;
+  }
 }
 
 export function ImportConfig<P extends ImportProfile>(props: {
   profile: P;
-  filters?: PickFileFilter[];
+  filters?: PathFilter[];
   onChange: ProfileFormProps<P>["onChange"];
 }): JSX.Element {
   const path = signal("");
   const busy = signal(false);
-  const selectedName = signal("");
   const warnings = signal<string[] | null>(null);
   const failure = signal("");
+  let pickedPath: string | null = null;
   let disposed = false;
   cleanup(() => { disposed = true; });
 
@@ -182,16 +183,17 @@ export function ImportConfig<P extends ImportProfile>(props: {
     const kind = props.profile.kind;
     const isCurrent = () => !disposed && props.profile.id === id && props.profile.kind === kind;
     busy.set(true);
+    failure.set("");
     try {
-      const selected = browse ? await pickLocalFile(props.filters) : undefined;
-      if (selected === null || !isCurrent()) return;
-      failure.set("");
-      if (selected && !selected.path) {
-        path.set("");
-        selectedName.set(selected.name);
+      if (browse) {
+        const selected = await pickLocalPath(t("forms.browseConfig"), props.filters);
+        if (selected !== null && isCurrent()) {
+          pickedPath = selected;
+          path.set(selected);
+        }
         return;
       }
-      const localPath = selected?.path ?? path().trim();
+      const localPath = pickedPath ?? path().trim();
       if (!localPath.startsWith("/")) {
         failure.set(t("forms.absolutePath"));
         return;
@@ -200,8 +202,8 @@ export function ImportConfig<P extends ImportProfile>(props: {
       if (!isCurrent()) return;
       if (result.profile.kind !== kind) throw new Error(t("forms.wrongConfigType"));
       props.onChange({ ...result.profile, id, group: props.profile.group } as P, result.password ?? "");
+      pickedPath = null;
       path.set("");
-      selectedName.set("");
       warnings.set(result.warnings);
     } catch (error) {
       if (isCurrent()) failure.set(errorMessage(error));
@@ -216,8 +218,11 @@ export function ImportConfig<P extends ImportProfile>(props: {
         label={t("forms.configPath")}
         value={path()}
         disabled={busy()}
-        onChange={({ value }) => path.set(value)}
-        hint={selectedName() ? t("forms.pickerPathMissing", { name: selectedName() }) : undefined}
+        onChange={({ value }) => {
+          pickedPath = null;
+          path.set(value);
+          failure.set("");
+        }}
       />
       <View class="flex-row flex-wrap gap-2">
         <Button variant="outline" label={t("forms.browseConfig")} disabled={busy()} onPress={() => run(true)} />

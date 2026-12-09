@@ -50,6 +50,29 @@ async fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> Resul
     blocking(f).await.map_err(|e| e.to_string())
 }
 
+/// A group of file types that the dialog shows.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct PathFilter {
+    /// The label for the file types.
+    name: String,
+    /// The file extensions without the leading dot.
+    extensions: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+async fn check_file_chooser() -> zbus::Result<()> {
+    let session = zbus::Connection::session().await?;
+    let chooser = zbus::Proxy::new(
+        &session,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.FileChooser",
+    )
+    .await?;
+    chooser.get_property::<u32>("version").await?;
+    Ok(())
+}
+
 /// Inti VPN: profil, sesi, master password, install, NetBird, Tailscale.
 #[module]
 pub struct Vpn;
@@ -130,6 +153,41 @@ impl Vpn {
     pub fn delete_profile(id: String) -> Result<(), String> {
         profile::delete_profile(app().clone(), id)
     }
+    /// Open a dialog to select a file or directory. Return its absolute path,
+    /// or null if the user cancels. On Linux, reject if the portal is unavailable.
+    pub async fn pick_path(
+        title: String,
+        filters: Vec<PathFilter>,
+        directory: Option<bool>,
+    ) -> Result<Option<String>, String> {
+        // rfd returns None for both an unavailable portal and a cancellation.
+        #[cfg(target_os = "linux")]
+        check_file_chooser()
+            .await
+            .map_err(|error| format!("XDG Desktop Portal file chooser is unavailable: {error}"))?;
+
+        run(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            for filter in filters {
+                dialog = dialog.add_filter(filter.name, &filter.extensions);
+            }
+            let path = if directory.unwrap_or(false) {
+                dialog.pick_folder()
+            } else {
+                dialog.pick_file()
+            };
+            let Some(path) = path else { return Ok(None) };
+            if !path.is_absolute() {
+                return Err("The file chooser did not return an absolute path.".into());
+            }
+            path.into_os_string()
+                .into_string()
+                .map(Some)
+                .map_err(|_| "The file chooser returned a path that is not valid UTF-8.".into())
+        })
+        .await?
+    }
+
     /// Impor file config WireGuard atau OpenVPN.
     pub async fn import_config(path: String, kind: String) -> Result<JsonValue, String> {
         json(run(move || profile::import_config(path, kind)).await??)

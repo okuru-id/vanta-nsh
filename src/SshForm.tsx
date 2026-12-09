@@ -1,7 +1,7 @@
-import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
+import { cleanup, computed, effect, signal, Text, View, type JSX } from "nsh";
 import type { SshAuth, SshProfile } from "./types";
 import {
-  ErrorText, Field, ProfileForm, Reconnect, SecretField, TextField, errorMessage, pickLocalFile, t,
+  ErrorText, Field, ProfileForm, Reconnect, SecretField, TextField, errorMessage, pickLocalPath, t,
   type ProfileFormProps,
 } from "./Advanced";
 import { PortField, validPort } from "./PortField";
@@ -13,6 +13,7 @@ export function SshForm(props: SshFormProps): JSX.Element {
   const secrets: Record<SshAuth, string> = { password: "", key: "" };
   const visible = signal(false);
   const picking = signal(false);
+  const keyAuth = computed(() => props.profile.auth === "key");
   const pickerError = signal("");
   const update = (patch: Partial<SshProfile>, secret = props.secret ?? "") =>
     props.onChange({ ...props.profile, ...patch }, secret);
@@ -44,11 +45,10 @@ export function SshForm(props: SshFormProps): JSX.Element {
     const id = props.profile.id;
     const current = () => !disposed && props.profile.id === id && props.profile.auth === "key";
     picking.set(true);
+    pickerError.set("");
     try {
-      const file = await pickLocalFile();
-      if (!file || !current()) return;
-      pickerError.set(file.path ? "" : t("forms.pickerPathMissing", { name: file.name }));
-      if (file.path) update({ key_path: file.path });
+      const path = await pickLocalPath(t("forms.browseKey"));
+      if (path !== null && current()) update({ key_path: path });
     } catch (error) {
       if (current()) pickerError.set(errorMessage(error));
     } finally {
@@ -74,9 +74,9 @@ export function SshForm(props: SshFormProps): JSX.Element {
           onChange={({ value }) => { if (value === "key" || value === "password") changeAuth(value); }}
         />
       </Field>
-      {props.profile.auth === "key" && (
+      {keyAuth() && (
         <View class="gap-2">
-          <TextField label={t("forms.keyPath")} value={props.profile.key_path} placeholder="~/.ssh/id_ed25519"
+          <TextField label={t("forms.keyPath")} value={props.profile.key_path} placeholder="~/.ssh/id_ed25519" disabled={picking()}
             onChange={({ value }) => {
               pickerError.set("");
               update({ key_path: value });

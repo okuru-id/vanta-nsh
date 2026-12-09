@@ -205,7 +205,7 @@
   "forms.ovpnRaw": "Konfigurasi OpenVPN (.ovpn)",
   "forms.ovpnRawHint": "Tempel isi file .ovpn. Masukkan sertifikat dan kunci ke blok inline, seperti <ca>. Impor file melakukannya secara otomatis.",
   "forms.password": "Kata sandi",
-  "forms.pickerPathMissing": "Masukkan path lengkap ke {name}. Pemilih file hanya memberikan nama file.",
+  "forms.pickerPortalUnavailable": "Pemilih file XDG Desktop Portal tidak tersedia. Masukkan path lengkap.",
   "forms.port": "Port",
   "forms.pppdDns": "Gunakan DNS melalui pppd (pppd-use-peerdns)",
   "forms.presharedKey": "Kunci prabagi",
