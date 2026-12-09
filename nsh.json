@@ -1,0 +1,17 @@
+{
+  "name": "Vanta nsh",
+  "id": "id.okuru.vanta.nsh",
+  "version": "0.2.0",
+  "build": 1,
+  "singleInstance": true,
+  "window": {
+    "title": "Vanta",
+    "defaultSize": { "width": 960, "height": 640 },
+    "closeOnPress": false
+  },
+  "dependencies": {
+    "vanta-native": {
+      "path": "ext/vanta-native"
+    }
+  }
+}

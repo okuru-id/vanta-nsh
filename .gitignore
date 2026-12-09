@@ -1,0 +1,4 @@
+.nsh/
+target/
+*.deb
+packaging/linux/build/

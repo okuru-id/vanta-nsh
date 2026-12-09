@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    systemctl enable vanta-nsh.service || true
+    systemctl restart vanta-nsh.service || true
+fi
+exit 0

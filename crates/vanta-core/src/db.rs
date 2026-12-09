@@ -1,0 +1,605 @@
+// Penyimpanan di SQLite (vanta.db): pengaturan UI (kv), profil koneksi, dan rahasia.
+//
+// Master password (opsional): isi tabel dienkripsi XChaCha20-Poly1305 dengan kunci data acak
+// (DEK). DEK disimpan terbungkus kunci dari master password (Argon2id) di tabel `meta`, jadi
+// mengganti password tidak perlu mengenkripsi ulang data. DEK hanya ada di memori selama
+// Vanta terbuka kuncinya.
+use crate::AppHandle;
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use zeroize::Zeroizing;
+
+use crate::i18n::tr;
+
+type Key = Zeroizing<[u8; 32]>;
+
+/// Kunci data selama terbuka; None = terkunci (atau master password tidak dipakai).
+static KEY: Mutex<Option<Key>> = Mutex::new(None);
+/// Master password dipakai (ada baris `master` di tabel meta).
+static ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static TEST_DB_SERIAL: Mutex<()> = Mutex::new(());
+
+const ENC: &str = "enc1:";
+pub(crate) const TASK_NOTIFICATIONS_KEY: &str = "vanta-task-notifications";
+pub(crate) const TASK_NOTIFICATION_SOUND_KEY: &str = "vanta-task-notification-sound";
+/// Pengaturan tampilan dan notifikasi yang tetap berlaku saat basis data terkunci.
+const PLAIN_KV: &[&str] = &[
+    "vanta-lang", "vanta-theme", "vanta-accent", "vanta-font", "vanta-font-size",
+    "vanta-window-radius", "vanta-window-border",
+    TASK_NOTIFICATIONS_KEY, TASK_NOTIFICATION_SOUND_KEY,
+];
+const MIN_PASSWORD: usize = 8;
+
+pub(crate) fn db() -> Result<&'static Mutex<Connection>, String> {
+    static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
+    if let Some(c) = DB.get() {
+        return Ok(c);
+    }
+    // Satu thread saja yang membuka; yang lain menunggu lalu memakai koneksi yang sama.
+    static INIT: Mutex<()> = Mutex::new(());
+    let _guard = INIT.lock().unwrap();
+    if let Some(c) = DB.get() {
+        return Ok(c);
+    }
+    // Test memakai folder sementara tanpa mengubah env (set_var saat test paralel tidak aman).
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!("vanta-db-test-{}", std::process::id()));
+    #[cfg(not(test))]
+    let dir = crate::profile::config_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("vanta.db");
+    let mut conn = Connection::open(&path).map_err(|e| e.to_string())?;
+    // Proses lain (askpass SSH) atau pembukaan bersamaan menunggu, bukan gagal "database is locked".
+    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    // Berisi config koneksi: hanya pemilik yang boleh membaca.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    // secure_delete: isi yang dihapus atau ditimpa diisi nol, tidak tertinggal di file.
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA secure_delete=ON;
+         CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS profiles (
+           id TEXT PRIMARY KEY, pos INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS secrets (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS tasks (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, title TEXT NOT NULL,
+           status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS tasks_scope ON tasks (scope);",
+    )
+    .map_err(|e| e.to_string())?;
+    migrate_task_children(&mut conn).map_err(|e| e.to_string())?;
+    ENABLED.store(read_master(&conn)?.is_some(), Ordering::SeqCst);
+    Ok(DB.get_or_init(|| Mutex::new(conn)))
+}
+
+fn migrate_task_children(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for column in ["parent_id", "plan_order"] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {column} INTEGER;"))?;
+        }
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS tasks_parent ON tasks (scope, parent_id);")?;
+    tx.commit()
+}
+
+// ---------------------------------------------------------------- enkripsi
+
+fn locked() -> String {
+    tr("Vanta terkunci: buka dulu dengan master password", "Vanta is locked: unlock it with the master password first").into()
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::getrandom(&mut b).expect("OS random number generator unavailable");
+    b
+}
+
+/// Token acak (hex) untuk keperluan lain, mis. askpass.
+pub fn random_token() -> String {
+    random::<32>().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn seal_with(key: &[u8; 32], aad: &str, plain: &[u8]) -> String {
+    let nonce = random::<24>();
+    let ct = XChaCha20Poly1305::new(key.into())
+        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad: aad.as_bytes() })
+        .expect("encryption failed");
+    let mut out = nonce.to_vec();
+    out.extend(ct);
+    format!("{ENC}{}", B64.encode(out))
+}
+
+fn open_with(key: &[u8; 32], aad: &str, stored: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let bad = || tr("Data terenkripsi rusak atau kuncinya salah", "Encrypted data is damaged or the key is wrong").to_string();
+    let raw = B64.decode(stored.strip_prefix(ENC).ok_or_else(bad)?).map_err(|_| bad())?;
+    if raw.len() < 24 {
+        return Err(bad());
+    }
+    let (nonce, ct) = raw.split_at(24);
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() })
+        .map(Zeroizing::new)
+        .map_err(|_| bad())
+}
+
+/// Associated data: nilai terikat ke tabel dan barisnya, jadi tidak bisa ditukar antarbaris.
+fn aad(table: &str, id: &str) -> String {
+    format!("{table}\0{id}")
+}
+
+fn plain_kv(table: &str, id: &str) -> bool {
+    table == "kv" && PLAIN_KV.contains(&id)
+}
+
+/// Nilai untuk disimpan: dienkripsi bila master password dipakai.
+fn seal(table: &str, id: &str, plain: &str) -> Result<String, String> {
+    if !ENABLED.load(Ordering::SeqCst) || plain_kv(table, id) {
+        return Ok(plain.into());
+    }
+    let key = KEY.lock().unwrap();
+    let key = key.as_ref().ok_or_else(locked)?;
+    Ok(seal_with(key, &aad(table, id), plain.as_bytes()))
+}
+
+/// Nilai tersimpan, dibuka bila terenkripsi.
+fn open(table: &str, id: &str, stored: String) -> Result<String, String> {
+    if !stored.starts_with(ENC) || plain_kv(table, id) {
+        return Ok(stored);
+    }
+    let key = KEY.lock().unwrap();
+    let key = key.as_ref().ok_or_else(locked)?;
+    let plain = open_with(key, &aad(table, id), &stored)?;
+    String::from_utf8(plain.to_vec()).map_err(|e| e.to_string())
+}
+
+/// Pengaturan master password di tabel meta. `dek` = kunci data, terbungkus kunci dari password.
+#[derive(Serialize, Deserialize)]
+struct Master {
+    v: u32,
+    /// Parameter Argon2id: memori (KiB), iterasi, paralelisme.
+    m: u32,
+    t: u32,
+    p: u32,
+    salt: String,
+    dek: String,
+}
+
+const DEK_AAD: &str = "vanta-master-dek";
+
+fn read_master(c: &Connection) -> Result<Option<Master>, String> {
+    let text: Option<String> =
+        c.query_row("SELECT value FROM meta WHERE key = 'master'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    text.map(|t| serde_json::from_str(&t).map_err(|e| e.to_string())).transpose()
+}
+
+fn derive(password: &str, m: u32, t: u32, p: u32, salt: &[u8]) -> Result<Key, String> {
+    let params = argon2::Params::new(m, t, p, Some(32)).map_err(|e| e.to_string())?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon.hash_password_into(password.as_bytes(), salt, key.as_mut()).map_err(|e| e.to_string())?;
+    Ok(key)
+}
+
+/// Bungkus `dek` dengan password baru (salt baru).
+fn wrap(password: &str, dek: &[u8; 32]) -> Result<Master, String> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Err(trf!("Master password minimal {MIN_PASSWORD} karakter", "The master password needs at least {MIN_PASSWORD} characters"));
+    }
+    // OWASP: Argon2id 19 MiB / 2 iterasi adalah batas bawah; ini lebih berat tapi tetap < 1 detik.
+    let (m, t, p) = if cfg!(test) { (8, 1, 1) } else { (64 * 1024, 3, 1) };
+    let salt = random::<16>();
+    let kek = derive(password, m, t, p, &salt)?;
+    Ok(Master { v: 1, m, t, p, salt: B64.encode(salt), dek: seal_with(&kek, DEK_AAD, dek) })
+}
+
+/// Buka kunci data dengan password; Err bila salah.
+fn unwrap_dek(master: &Master, password: &str) -> Result<Key, String> {
+    let salt = B64.decode(&master.salt).map_err(|e| e.to_string())?;
+    let kek = derive(password, master.m, master.t, master.p, &salt)?;
+    let dek = open_with(&kek, DEK_AAD, &master.dek).map_err(|_| tr("Master password salah", "Wrong master password").to_string())?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    if dek.len() != 32 {
+        return Err(tr("Kunci data rusak", "The data key is damaged").into());
+    }
+    key.copy_from_slice(&dek);
+    Ok(key)
+}
+
+const TABLES: [(&str, &str, &str); 3] = [("secrets", "id", "value"), ("profiles", "id", "data"), ("kv", "key", "value")];
+
+/// Ubah semua isi tabel dengan `f(table, id, value)`, dalam satu transaksi.
+fn rewrite_all(c: &mut Connection, f: impl Fn(&str, &str, String) -> Result<String, String>) -> Result<(), String> {
+    let tx = c.transaction().map_err(|e| e.to_string())?;
+    for (table, id_col, val_col) in TABLES {
+        let rows: Vec<(String, String)> = {
+            let mut st = tx.prepare(&format!("SELECT {id_col}, {val_col} FROM {table}")).map_err(|e| e.to_string())?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        for (id, value) in rows {
+            let new = f(table, &id, value)?;
+            tx.execute(&format!("UPDATE {table} SET {val_col} = ?1 WHERE {id_col} = ?2"), params![new, id])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Buang isi lama (plaintext atau terenkripsi) dari file dan WAL.
+fn compact(c: &Connection) {
+    let _ = c.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+}
+
+/// Salinan data lama yang belum terenkripsi, ditinggalkan migrasi sebelumnya.
+fn remove_legacy_files() {
+    #[cfg(not(test))]
+    {
+        let dir = crate::profile::config_dir();
+        for name in ["profiles.json.migrated", "profiles.v1.json", "tailscale.v1.json"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct MasterStatus {
+    enabled: bool,
+    unlocked: bool,
+}
+
+#[cfg(test)]
+fn is_locked() -> bool {
+    let _ = db();
+    ENABLED.load(Ordering::SeqCst) && KEY.lock().unwrap().is_none()
+}
+pub fn master_status() -> Result<MasterStatus, String> {
+    db()?;
+    let enabled = ENABLED.load(Ordering::SeqCst);
+    Ok(MasterStatus { enabled, unlocked: !enabled || KEY.lock().unwrap().is_some() })
+}
+
+fn unlock_with(password: &str) -> Result<(), String> {
+    let master = read_master(&db()?.lock().unwrap())?.ok_or_else(|| tr("Master password belum diatur", "No master password is set"))?;
+    let key = unwrap_dek(&master, password)?;
+    *KEY.lock().unwrap() = Some(key);
+    Ok(())
+}
+pub fn master_unlock(app: AppHandle, password: String) -> Result<(), String> {
+    unlock_with(&password)?;
+    crate::tray::sync_profiles(&app);
+    Ok(())
+}
+
+/// Cek master password tanpa mengubah status kunci. Tanpa master password: selalu lolos.
+pub fn master_verify(password: &str) -> Result<(), String> {
+    let master = read_master(&db()?.lock().unwrap())?;
+    master.map_or(Ok(()), |m| unwrap_dek(&m, password).map(drop))
+}
+
+fn lock_db() {
+    if ENABLED.load(Ordering::SeqCst) {
+        *KEY.lock().unwrap() = None;
+    }
+}
+pub fn master_lock(app: AppHandle) {
+    lock_db();
+    crate::tray::sync_profiles(&app);
+}
+
+/// Pasang master password: enkripsi semua isi yang ada.
+pub fn master_enable(password: String) -> Result<(), String> {
+    let mut c = db()?.lock().unwrap();
+    if read_master(&c)?.is_some() {
+        return Err(tr("Master password sudah diatur", "A master password is already set").into());
+    }
+    let dek = Zeroizing::new(random::<32>());
+    let master = wrap(&password, &dek)?;
+    rewrite_all(&mut c, |table, id, v| Ok(if v.starts_with(ENC) || plain_kv(table, id) { v } else { seal_with(&dek, &aad(table, id), v.as_bytes()) }))?;
+    c.execute("INSERT INTO meta (key, value) VALUES ('master', ?1)", [serde_json::to_string(&master).unwrap()])
+        .map_err(|e| e.to_string())?;
+    *KEY.lock().unwrap() = Some(dek);
+    ENABLED.store(true, Ordering::SeqCst);
+    compact(&c);
+    remove_legacy_files();
+    Ok(())
+}
+pub fn master_change(old: String, new: String) -> Result<(), String> {
+    let c = db()?.lock().unwrap();
+    let master = read_master(&c)?.ok_or_else(|| tr("Master password belum diatur", "No master password is set"))?;
+    let dek = unwrap_dek(&master, &old)?;
+    let master = wrap(&new, &dek)?;
+    c.execute("UPDATE meta SET value = ?1 WHERE key = 'master'", [serde_json::to_string(&master).unwrap()])
+        .map_err(|e| e.to_string())?;
+    compact(&c);
+    Ok(())
+}
+
+/// Lepas master password: simpan lagi semua isi tanpa enkripsi.
+pub fn master_disable(password: String) -> Result<(), String> {
+    let mut c = db()?.lock().unwrap();
+    let master = read_master(&c)?.ok_or_else(|| tr("Master password belum diatur", "No master password is set"))?;
+    let dek = unwrap_dek(&master, &password)?;
+    rewrite_all(&mut c, |table, id, v| {
+        if !v.starts_with(ENC) || plain_kv(table, id) {
+            return Ok(v);
+        }
+        String::from_utf8(open_with(&dek, &aad(table, id), &v)?.to_vec()).map_err(|e| e.to_string())
+    })?;
+    c.execute("DELETE FROM meta WHERE key = 'master'", []).map_err(|e| e.to_string())?;
+    ENABLED.store(false, Ordering::SeqCst);
+    *KEY.lock().unwrap() = None;
+    compact(&c);
+    Ok(())
+}
+
+/// Lupa master password: hapus semua data terenkripsi dan master password-nya.
+fn reset_db() -> Result<(), String> {
+    let mut c = db()?.lock().unwrap();
+    let tx = c.transaction().map_err(|e| e.to_string())?;
+    for (table, _, val_col) in TABLES {
+        tx.execute(&format!("DELETE FROM {table} WHERE substr({val_col}, 1, {}) = ?1", ENC.len()), [ENC])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.execute("DELETE FROM meta WHERE key = 'master'", []).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    ENABLED.store(false, Ordering::SeqCst);
+    *KEY.lock().unwrap() = None;
+    compact(&c);
+    Ok(())
+}
+pub fn master_reset(app: AppHandle) -> Result<(), String> {
+    reset_db()?;
+    crate::tray::sync_profiles(&app);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- kv
+
+/// Semua isi yang key-nya diawali `prefix`. Saat terkunci hanya nilai yang dapat dibaca.
+pub fn kv_load(prefix: String) -> Result<HashMap<String, String>, String> {
+    let c = db()?.lock().unwrap();
+    let locked = is_locked_inner();
+    let mut st = c
+        .prepare("SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1")
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> = st
+        .query_map([&prefix], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    rows.into_iter()
+        .filter(|(k, v)| !locked || !v.starts_with(ENC) || plain_kv("kv", k))
+        .map(|(k, v)| Ok((k.clone(), open("kv", &k, v)?)))
+        .collect()
+}
+
+/// Seperti `is_locked`, untuk dipanggil saat koneksi sudah dipegang.
+fn is_locked_inner() -> bool {
+    ENABLED.load(Ordering::SeqCst) && KEY.lock().unwrap().is_none()
+}
+
+/// `value` null berarti hapus.
+pub fn kv_set(key: String, value: Option<String>) -> Result<(), String> {
+    let c = db()?.lock().unwrap();
+    kv_write(&c, &key, value.as_deref())
+}
+
+#[allow(dead_code)]
+pub(crate) fn kv_read(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    let stored = conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| row.get(0))
+        .optional().map_err(|e| e.to_string())?;
+    stored.map(|value| open("kv", key, value)).transpose()
+}
+
+pub(crate) fn kv_write(conn: &Connection, key: &str, value: Option<&str>) -> Result<(), String> {
+    match value {
+        Some(v) => {
+            let v = seal("kv", key, v)?;
+            conn.execute(
+                "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+                params![key, v],
+            )
+        }
+        None => conn.execute("DELETE FROM kv WHERE key = ?1", [key]),
+    }
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------- profil dan rahasia
+
+/// Koneksi VPN/SSH tersimpan (JSON profil, tanpa rahasia), urut sesuai daftar.
+pub fn profiles_load() -> Result<Vec<String>, String> {
+    let c = db()?.lock().unwrap();
+    let mut st = c.prepare("SELECT id, data FROM profiles ORDER BY pos").map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    rows.into_iter().map(|(id, data)| open("profiles", &id, data)).collect()
+}
+
+/// Ganti seluruh isi tabel profil; `rows` = (id, kind, json).
+pub fn profiles_store(rows: &[(String, String, String)]) -> Result<(), String> {
+    let mut c = db()?.lock().unwrap();
+    // Saat terkunci, tabel tidak boleh terhapus (mis. daftar kosong karena gagal dimuat).
+    if is_locked_inner() {
+        return Err(locked());
+    }
+    let sealed = rows
+        .iter()
+        .map(|(id, kind, data)| Ok((id, if ENABLED.load(Ordering::SeqCst) { "" } else { kind.as_str() }, seal("profiles", id, data)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let tx = c.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM profiles", []).map_err(|e| e.to_string())?;
+    for (i, (id, kind, data)) in sealed.iter().enumerate() {
+        tx.execute("INSERT INTO profiles (id, pos, kind, data) VALUES (?1, ?2, ?3, ?4)", params![id, i as i64, kind, data])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Rahasia koneksi (password, passphrase, private key, auth key) per id.
+pub fn secret_get(id: &str) -> Option<String> {
+    let c = db().ok()?.lock().unwrap();
+    let v: String = c.query_row("SELECT value FROM secrets WHERE id = ?1", [id], |r| r.get(0)).ok()?;
+    open("secrets", id, v).ok()
+}
+
+pub fn secret_set(id: &str, value: &str) -> Result<(), String> {
+    let c = db()?.lock().unwrap();
+    let v = seal("secrets", id, value)?;
+    c.execute("INSERT INTO secrets (id, value) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET value = ?2", params![id, v])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub fn secret_delete(id: &str) {
+    if let Ok(c) = db() {
+        let _ = c.lock().unwrap().execute("DELETE FROM secrets WHERE id = ?1", [id]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_preserves_existing_root_tasks() {
+        let mut conn = super::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE tasks (id INTEGER PRIMARY KEY, scope TEXT, title TEXT);
+                            INSERT INTO tasks VALUES (1, '/proyek', 'Task lama');").unwrap();
+        super::migrate_task_children(&mut conn).unwrap();
+        super::migrate_task_children(&mut conn).unwrap();
+        let data: (String, Option<i64>, Option<i64>) = conn.query_row(
+            "SELECT title, parent_id, plan_order FROM tasks WHERE id = 1", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(data, ("Task lama".into(), None, None));
+    }
+
+    #[test]
+    fn simpan_muat_hapus() {
+        let _s = TEST_DB_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        kv_set("vanta-agent-x".into(), Some("[1]".into())).unwrap();
+        kv_set("lain".into(), Some("2".into())).unwrap();
+        let m = kv_load("vanta-agent-".into()).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m["vanta-agent-x"], "[1]");
+        kv_set("vanta-agent-x".into(), None).unwrap();
+        assert!(kv_load("vanta-agent-".into()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rahasia() {
+        let _s = TEST_DB_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        secret_set("t1", "a").unwrap();
+        secret_set("t1", "b").unwrap();
+        assert_eq!(secret_get("t1").as_deref(), Some("b"));
+        secret_delete("t1");
+        assert_eq!(secret_get("t1"), None);
+    }
+
+    fn raw(table: &str, id_col: &str, col: &str, id: &str) -> String {
+        let c = db().unwrap().lock().unwrap();
+        c.query_row(&format!("SELECT {col} FROM {table} WHERE {id_col} = ?1"), [id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn master_password() {
+        let _s = TEST_DB_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        secret_set("m1", "rahasia-vpn").unwrap();
+        kv_set("vanta-m-snippets".into(), Some("[\"df -h\"]".into())).unwrap();
+        kv_set("vanta-theme".into(), Some("dark".into())).unwrap();
+        profiles_store(&[("pm".into(), "ssh".into(), "{\"host\":\"srv\"}".into())]).unwrap();
+
+        assert!(master_enable("pendek".into()).is_err());
+        master_enable("kata-sandi-panjang".into()).unwrap();
+        // Pengaturan yang dibutuhkan saat terkunci tetap dapat dibaca.
+        kv_set(TASK_NOTIFICATIONS_KEY.into(), Some("false".into())).unwrap();
+        kv_set(TASK_NOTIFICATION_SOUND_KEY.into(), Some("false".into())).unwrap();
+        assert!(raw("secrets", "id", "value", "m1").starts_with(ENC));
+        assert!(raw("kv", "key", "value", "vanta-m-snippets").starts_with(ENC));
+        {
+            let c = db().unwrap().lock().unwrap();
+            assert_eq!(kv_read(&c, "vanta-m-snippets").unwrap().as_deref(), Some("[\"df -h\"]"));
+        }
+        assert!(raw("profiles", "id", "data", "pm").starts_with(ENC));
+        assert_eq!(raw("kv", "key", "value", "vanta-theme"), "dark");
+        assert_eq!(secret_get("m1").as_deref(), Some("rahasia-vpn"));
+
+        // Terkunci: rahasia tidak terbaca, tabel profil tidak boleh tertimpa.
+        lock_db();
+        assert!(is_locked());
+        {
+            let c = db().unwrap().lock().unwrap();
+            assert!(kv_read(&c, "vanta-m-snippets").is_err());
+        }
+        assert_eq!(secret_get("m1"), None);
+        assert!(profiles_load().is_err());
+        assert!(profiles_store(&[]).is_err());
+        assert!(secret_set("m2", "x").is_err());
+        let kv = kv_load("vanta-".into()).unwrap();
+        assert!(kv.contains_key("vanta-theme") && !kv.contains_key("vanta-m-snippets"));
+        assert_eq!(kv[TASK_NOTIFICATIONS_KEY], "false");
+        assert_eq!(kv[TASK_NOTIFICATION_SOUND_KEY], "false");
+
+        assert!(unlock_with("salah-sandinya").is_err());
+        unlock_with("kata-sandi-panjang").unwrap();
+        assert_eq!(profiles_load().unwrap(), vec!["{\"host\":\"srv\"}".to_string()]);
+
+        // Ganti password: data tetap terbaca dengan password baru saja.
+        assert!(master_change("salah-sandinya".into(), "sandi-baru-123".into()).is_err());
+        master_change("kata-sandi-panjang".into(), "sandi-baru-123".into()).unwrap();
+        lock_db();
+        assert!(unlock_with("kata-sandi-panjang").is_err());
+        unlock_with("sandi-baru-123").unwrap();
+
+        // Baris tidak bisa ditukar: nilai m1 yang dipindah ke id lain gagal dibuka.
+        {
+            let c = db().unwrap().lock().unwrap();
+            c.execute("INSERT INTO secrets (id, value) SELECT 'm3', value FROM secrets WHERE id = 'm1'", []).unwrap();
+        }
+        assert_eq!(secret_get("m3"), None);
+        secret_delete("m3");
+
+        master_disable("sandi-baru-123".into()).unwrap();
+        assert_eq!(raw("secrets", "id", "value", "m1"), "rahasia-vpn");
+        assert_eq!(raw("kv", "key", "value", "vanta-m-snippets"), "[\"df -h\"]");
+        assert!(!is_locked());
+
+        // Lupa password: data terenkripsi dihapus, sisanya tetap.
+        master_enable("kata-sandi-panjang".into()).unwrap();
+        lock_db();
+        reset_db().unwrap();
+        assert_eq!(secret_get("m1"), None);
+        assert_eq!(kv_load("vanta-theme".into()).unwrap()["vanta-theme"], "dark");
+        assert!(!is_locked());
+        secret_set("m1", "baru").unwrap();
+        assert_eq!(raw("secrets", "id", "value", "m1"), "baru");
+        secret_delete("m1");
+        kv_set(TASK_NOTIFICATIONS_KEY.into(), None).unwrap();
+        kv_set(TASK_NOTIFICATION_SOUND_KEY.into(), None).unwrap();
+        kv_set("vanta-m-snippets".into(), None).unwrap();
+        profiles_store(&[]).unwrap();
+    }
+}

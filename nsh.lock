@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "vanta-native",
+      "version": "0.1.0",
+      "path": "ext/vanta-native",
+      "module": "vanta-native"
+    }
+  ]
+}
